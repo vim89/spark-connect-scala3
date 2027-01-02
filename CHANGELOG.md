@@ -3,6 +3,14 @@
 All notable changes to this project are documented in this file. The format is
 based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- A write could run twice, and still report success, when the server restarted before
+  it replied. The client now sends the server-side session id, as Apache Spark does, so
+  the restarted server refuses the repeated write.
+
 ## [0.5.0] - 2026-11-17
 
 ### Added

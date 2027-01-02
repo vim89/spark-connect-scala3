@@ -68,6 +68,14 @@ class SparkConnectClient private[sql] (
   /** The stable session id shared by all requests issued through this client. */
   val sessionId: String = configuration.sessionId.getOrElse(UUID.randomUUID().toString)
 
+  // The server's own id for this session, taken from its first response. A restarted server has a
+  // different one and refuses requests that carry the old id, so a lost command cannot run twice.
+  @volatile private var serverSideSessionId: Option[String] = None
+
+  private def observeServerSession(id: String): Unit = synchronized {
+    if (serverSideSessionId.isEmpty && id.nonEmpty) serverSideSessionId = Some(id)
+  }
+
   def userAgent: String = configuration.userAgent
   def host: String = configuration.host
   def port: Int = configuration.port
@@ -143,8 +151,17 @@ class SparkConnectClient private[sql] (
       s"Invalid operationId: $resolvedOperationId. The id must be an UUID string of " +
         "the format `00112233-4455-6677-8899-aabbccddeeff`"
     )
+    // The reattachable iterator sends the plan again when the server does not know the operation.
+    // Repeating a query is harmless, but a command may have run already on a server that restarted.
+    // Learn the server's id first, so that a new server refuses the repeated command.
+    if (
+      configuration.useReattachableExecute && plan.opType.isCommand && serverSideSessionId.isEmpty
+    ) {
+      sparkVersion
+    }
     val request = proto.ExecutePlanRequest(
       sessionId = sessionId,
+      clientObservedServerSideSessionId = serverSideSessionId,
       userContext = Some(userContext),
       plan = Some(plan),
       clientType = Some(userAgent),
@@ -160,7 +177,11 @@ class SparkConnectClient private[sql] (
         // No deadline here: timing out would kill the execution with no way to resume it.
         executeNonReattachable(request)
       }
-    exceptions.convertIterator(responses, Some(resolvedOperationId))
+    val observed = responses.mapClosable { response =>
+      observeServerSession(response.serverSideSessionId)
+      response
+    }
+    exceptions.convertIterator(observed, Some(resolvedOperationId))
   }
 
   /**
@@ -202,15 +223,18 @@ class SparkConnectClient private[sql] (
   private[sql] def analyze(analyze: proto.AnalyzePlanRequest.Analyze): proto.AnalyzePlanResponse = {
     val request = proto.AnalyzePlanRequest(
       sessionId = sessionId,
+      clientObservedServerSideSessionId = serverSideSessionId,
       userContext = Some(userContext),
       clientType = Some(userAgent),
       analyze = analyze
     )
-    exceptions.convert(
+    val response = exceptions.convert(
       retryHandler.retry(
         stubWithDeadline(configuration.rpcDeadlines.analyzePlan).analyzePlan(request)
       )
     )
+    observeServerSession(response.serverSideSessionId)
+    response
   }
 
   private[sql] def analyzeSchema(plan: proto.Plan): proto.DataType =
@@ -292,13 +316,16 @@ class SparkConnectClient private[sql] (
   private def config(operation: proto.ConfigRequest.Operation): proto.ConfigResponse = {
     val request = proto.ConfigRequest(
       sessionId = sessionId,
+      clientObservedServerSideSessionId = serverSideSessionId,
       userContext = Some(userContext),
       clientType = Some(userAgent),
       operation = Some(operation)
     )
-    exceptions.convert(
+    val response = exceptions.convert(
       retryHandler.retry(stubWithDeadline(configuration.rpcDeadlines.config).config(request))
     )
+    observeServerSession(response.serverSideSessionId)
+    response
   }
 
   private[sql] def setConf(key: String, value: String): Unit =
