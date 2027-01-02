@@ -20,7 +20,7 @@ package org.apache.spark.sql.connect.client
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{blocking, Await, ExecutionContext, Future}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters._
 
@@ -34,12 +34,19 @@ class ServerRestartSuite extends munit.FunSuite {
   /**
    * Runs the first plan it gets, then restarts before replying: it forgets the operation and gets a
    * new server-side session id. Like Spark, it refuses a request that carries the old id.
+   *
+   * @param restarts
+   *   whether to restart at all, or to answer every plan.
+   * @param sendsSessionId
+   *   whether responses carry the server-side session id. Servers older than Spark 4.0 do not.
    */
-  private class RestartingServer extends proto.SparkConnectServiceGrpc.SparkConnectService {
+  private class RestartingServer(restarts: Boolean = true, sendsSessionId: Boolean = true)
+      extends proto.SparkConnectServiceGrpc.SparkConnectService {
     val runs = new AtomicInteger()
     val analyzeCalls = new AtomicInteger()
     val observed = new CopyOnWriteArrayList[Option[String]]()
     @volatile private var serverSession = "before"
+    private def sentSession = if (sendsSessionId) serverSession else ""
 
     override def executePlan(
         r: proto.ExecutePlanRequest,
@@ -48,14 +55,14 @@ class ServerRestartSuite extends munit.FunSuite {
       observed.add(r.clientObservedServerSideSessionId)
       if (r.clientObservedServerSideSessionId.exists(_ != serverSession)) {
         fail(out, "INVALID_HANDLE.SESSION_CHANGED")
-      } else if (runs.incrementAndGet() == 1) {
+      } else if (runs.incrementAndGet() == 1 && restarts) {
         serverSession = "after"
         out.onError(Status.UNAVAILABLE.asRuntimeException())
       } else {
         out.onNext(
           proto.ExecutePlanResponse(
             sessionId = r.sessionId,
-            serverSideSessionId = serverSession,
+            serverSideSessionId = sentSession,
             responseId = "1",
             responseType = proto.ExecutePlanResponse.ResponseType
               .ResultComplete(proto.ExecutePlanResponse.ResultComplete())
@@ -73,7 +80,7 @@ class ServerRestartSuite extends munit.FunSuite {
     override def analyzePlan(r: proto.AnalyzePlanRequest): Future[proto.AnalyzePlanResponse] = {
       analyzeCalls.incrementAndGet()
       Future.successful(
-        proto.AnalyzePlanResponse(sessionId = r.sessionId, serverSideSessionId = serverSession)
+        proto.AnalyzePlanResponse(sessionId = r.sessionId, serverSideSessionId = sentSession)
       )
     }
 
@@ -96,8 +103,9 @@ class ServerRestartSuite extends munit.FunSuite {
     private def unused = Future.failed(Status.UNIMPLEMENTED.asRuntimeException())
   }
 
-  private def withClient(f: (RestartingServer, SparkConnectClient) => Unit): Unit = {
-    val service = new RestartingServer
+  private def withClient(
+      service: RestartingServer
+  )(f: (RestartingServer, SparkConnectClient) => Unit): Unit = {
     val server = ServerBuilder
       .forPort(0)
       .addService(proto.SparkConnectServiceGrpc.bindService(service, ExecutionContext.global))
@@ -118,17 +126,20 @@ class ServerRestartSuite extends munit.FunSuite {
   private val command = proto.Plan(proto.Plan.OpType.Command(proto.Command()))
   private val query = proto.Plan(proto.Plan.OpType.Root(proto.Relation()))
 
-  test("a command that is the first call does not run again on a restarted server") {
-    withClient { (service, client) =>
-      val error = intercept[Exception](client.execute(command).toList)
-      assert(error.getMessage.contains("SESSION_CHANGED"), error.getMessage)
-      assertEquals(service.runs.get, 1)
-      assertEquals(service.observed.asScala.toList, List(Some("before"), Some("before")))
+  // Catalog changes are sent as queries, so both kinds need the same protection.
+  Seq("command" -> command, "query" -> query).foreach { case (kind, plan) =>
+    test(s"a $kind that is the first call does not run again on a restarted server") {
+      withClient(new RestartingServer) { (service, client) =>
+        val error = intercept[Exception](client.execute(plan).toList)
+        assert(error.getMessage.contains("SESSION_CHANGED"), error.getMessage)
+        assertEquals(service.runs.get, 1)
+        assertEquals(service.observed.asScala.toList, List(Some("before"), Some("before")))
+      }
     }
   }
 
-  test("a command after another call does not run again and needs no extra request") {
-    withClient { (service, client) =>
+  test("an execution after another call needs no extra request") {
+    withClient(new RestartingServer) { (service, client) =>
       client.sparkVersion
       intercept[Exception](client.execute(command).toList)
       assertEquals(service.runs.get, 1)
@@ -136,11 +147,25 @@ class ServerRestartSuite extends munit.FunSuite {
     }
   }
 
-  test("a query that is the first call still recovers and needs no extra request") {
-    withClient { (service, client) =>
-      assertEquals(client.execute(query).toList.size, 1)
-      assertEquals(service.runs.get, 2)
-      assertEquals(service.analyzeCalls.get, 0)
+  test("a server that sends no session id is asked only once") {
+    withClient(new RestartingServer(restarts = false, sendsSessionId = false)) {
+      (service, client) =>
+        (1 to 3).foreach(_ => client.execute(command).toList)
+        assertEquals(service.runs.get, 3)
+        assertEquals(service.analyzeCalls.get, 1)
+        assertEquals(service.observed.asScala.toSet, Set(Option.empty[String]))
+    }
+  }
+
+  test("concurrent first executions all carry the session id") {
+    withClient(new RestartingServer(restarts = false)) { (service, client) =>
+      implicit val ec: ExecutionContext = ExecutionContext.global
+      val runs = Future.sequence(
+        (1 to 8).map(_ => Future(blocking(client.execute(command).toList)))
+      )
+      Await.result(runs, FiniteDuration(30, "s"))
+      assertEquals(service.observed.asScala.toList, List.fill(8)(Option("before")))
+      assertEquals(service.analyzeCalls.get, 1)
     }
   }
 }

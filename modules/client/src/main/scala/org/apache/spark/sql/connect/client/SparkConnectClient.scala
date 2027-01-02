@@ -20,6 +20,7 @@ package org.apache.spark.sql.connect.client
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64, UUID}
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
@@ -68,13 +69,31 @@ class SparkConnectClient private[sql] (
   /** The stable session id shared by all requests issued through this client. */
   val sessionId: String = configuration.sessionId.getOrElse(UUID.randomUUID().toString)
 
-  // The server's own id for this session, taken from its first response. A restarted server has a
-  // different one and refuses requests that carry the old id, so a lost command cannot run twice.
-  @volatile private var serverSideSessionId: Option[String] = None
+  // The server's own id for this session, set once from the first response that has it. A restarted
+  // server has a different id and refuses requests that carry the old one.
+  private val observedServerSession = new AtomicReference[Option[String]](None)
 
-  private def observeServerSession(id: String): Unit = synchronized {
-    if (serverSideSessionId.isEmpty && id.nonEmpty) serverSideSessionId = Some(id)
+  private def observeServerSession(id: String): Unit =
+    if (id.nonEmpty) observedServerSession.compareAndSet(None, Some(id))
+
+  // Asks at most once, because a server older than Spark 4.0 never sends an id.
+  private lazy val requestedServerSession: Option[String] = {
+    sparkVersion // any small request will do: `analyze` records the id of its response
+    observedServerSession.get
   }
+
+  /**
+   * The server-side session id that an execution must carry. May send a request to learn it.
+   *
+   * A reattachable execution is sent again when the server does not know its operation. The server
+   * may have restarted after running it, and only this id lets it refuse the repeat. This holds for
+   * every plan: catalog changes such as `createTable` are sent as queries, not as commands. Other
+   * executions are never sent again, so they do not need to ask.
+   */
+  private def serverSessionForExecution(): Option[String] =
+    observedServerSession.get.orElse(
+      if (configuration.useReattachableExecute) requestedServerSession else None
+    )
 
   def userAgent: String = configuration.userAgent
   def host: String = configuration.host
@@ -151,17 +170,9 @@ class SparkConnectClient private[sql] (
       s"Invalid operationId: $resolvedOperationId. The id must be an UUID string of " +
         "the format `00112233-4455-6677-8899-aabbccddeeff`"
     )
-    // The reattachable iterator sends the plan again when the server does not know the operation.
-    // Repeating a query is harmless, but a command may have run already on a server that restarted.
-    // Learn the server's id first, so that a new server refuses the repeated command.
-    if (
-      configuration.useReattachableExecute && plan.opType.isCommand && serverSideSessionId.isEmpty
-    ) {
-      sparkVersion
-    }
     val request = proto.ExecutePlanRequest(
       sessionId = sessionId,
-      clientObservedServerSideSessionId = serverSideSessionId,
+      clientObservedServerSideSessionId = serverSessionForExecution(),
       userContext = Some(userContext),
       plan = Some(plan),
       clientType = Some(userAgent),
@@ -223,7 +234,7 @@ class SparkConnectClient private[sql] (
   private[sql] def analyze(analyze: proto.AnalyzePlanRequest.Analyze): proto.AnalyzePlanResponse = {
     val request = proto.AnalyzePlanRequest(
       sessionId = sessionId,
-      clientObservedServerSideSessionId = serverSideSessionId,
+      clientObservedServerSideSessionId = observedServerSession.get,
       userContext = Some(userContext),
       clientType = Some(userAgent),
       analyze = analyze
@@ -316,7 +327,7 @@ class SparkConnectClient private[sql] (
   private def config(operation: proto.ConfigRequest.Operation): proto.ConfigResponse = {
     val request = proto.ConfigRequest(
       sessionId = sessionId,
-      clientObservedServerSideSessionId = serverSideSessionId,
+      clientObservedServerSideSessionId = observedServerSession.get,
       userContext = Some(userContext),
       clientType = Some(userAgent),
       operation = Some(operation)

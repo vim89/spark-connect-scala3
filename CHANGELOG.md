@@ -9,7 +9,11 @@ based on Keep a Changelog, and this project adheres to Semantic Versioning.
 
 - A write could run twice, and still report success, when the server restarted before
   it replied. The client now sends the server-side session id, as Apache Spark does, so
-  the restarted server refuses the repeated write.
+  the restarted server refuses the repeated write. This needs Spark 4.0 or later, because
+  older servers do not send that id.
+  - A session in use now fails after a server restart and has to be created again. Before,
+    it continued without its temporary views and settings.
+  - A session whose first call is an execution sends one small request before it.
 
 ## [0.5.0] - 2026-11-17
 
